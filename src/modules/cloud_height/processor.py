@@ -1,12 +1,12 @@
+import itertools
 import numpy as np
 from tqdm import tqdm
 import multiprocessing
 import queue
-import os
-import tempfile
-import pickle
 import logging
 from rasterio.transform import Affine
+from scipy import sparse
+from scipy.spatial import cKDTree
 
 
 # Standardized Imports
@@ -35,6 +35,7 @@ class CloudHeightProcessor(BaseProcessor):
     def __init__(self, config: CloudHeightConfig):
         self.config = config
         self.gaussian_kernel = self._constructGaussianKernel()
+        self._offset_cache = {}
 
     def _process(self, scene: Sentinel2Scene, cloud_mask: Optional[Union[CloudMaskData, np.ndarray, str, Path]] = None) -> CloudHeightGridData:
         """
@@ -74,92 +75,88 @@ class CloudHeightProcessor(BaseProcessor):
                   # ColumnExtractor's interpolator handles this somewhat, but resolution mismatch might be weird.
                   # Assuming 10m based mask for now.
 
-        shm_dir = self.config.temp_dir or "/dev/shm"
-        with tempfile.TemporaryDirectory(dir=shm_dir) as temp_dir:
-            logger.info("Using temporary directory: %s", temp_dir)
+        width_m, height_m = scene.get_scene_size_meters()
+        max_points = int((width_m * height_m) / (self.config.stride ** 2) * 2)
+        logger.info(f"Initialized buffer for up to {max_points} points for scene size {width_m:.0f}m x {height_m:.0f}m")
 
-            
+        N_heights = len(self.config.heights)
+        heights_buffer = np.zeros((max_points, N_heights), dtype=np.float32)
 
-            width_m, height_m = scene.get_scene_size_meters()
-            max_points = int((width_m * height_m) / (self.config.stride ** 2) * 2)
-            logger.info(f"Initialized buffer for up to {max_points} points for scene size {width_m:.0f}m x {height_m:.0f}m")
-            
-            N_heights = len(self.config.heights)
-            heights_buffer = np.zeros((max_points, N_heights), dtype=np.float32)
+        coords_buffer = np.zeros((max_points, 2), dtype=np.float32)
+        count = 0
 
-            coords_buffer = np.zeros((max_points, 2), dtype=np.float32)
-            count = 0
-            
-            # Pass mask to extractor
-            column_extractor = ColumnExtractor(scene, self.config, mask=mask_array)
-            column_iterator = ColumnIterator(
-                column_extractor, n_workers=self.config.n_workers, temp_dir=temp_dir)
-            
-            # Worker and Queue logic
-            result_queue = multiprocessing.Queue()
-            workers = []
-            try:
-                for _ in range(self.config.n_workers):
-                    p = multiprocessing.Process(target=self._worker_job, args=(column_iterator.queue, result_queue))
-                    workers.append(p)
-                    p.start()
+        # The workers build their own columns from this extractor, which they
+        # inherit when forked; the queue carries only column indices.
+        column_extractor = ColumnExtractor(scene, self.config, mask=mask_array)
+        column_iterator = ColumnIterator(column_extractor, n_workers=self.config.n_workers)
 
-                total_columns = len(column_iterator)
-                stall_timeout = self.config.stall_timeout
-                with tqdm(total=total_columns, desc="Processing Columns") as pbar:
-                    for done in range(total_columns):
-                        try:
-                            result = result_queue.get(timeout=stall_timeout)
-                        except queue.Empty:
-                            # No result for stall_timeout seconds. A process that
-                            # died holding the queue's internal lock leaves every
-                            # survivor blocked in get() with nothing raised, so
-                            # waiting longer cannot recover it - abort the scene
-                            # and let the caller move on to the next one.
-                            self._report_stall(
-                                column_iterator, workers, done, total_columns,
-                                stall_timeout)
-                            raise RuntimeError(
-                                f"Cloud-height retrieval stalled after "
-                                f"{done}/{total_columns} columns "
-                                f"(no result for {stall_timeout:.0f}s)")
-                        if 'error' in result:
-                            logger.error(result['error'])
-                        else:
-                            retrievals = result.get('retrievals')
-                            if retrievals and len(retrievals) > 0:
-                                num = len(retrievals)
-                                if count + num > max_points:
-                                    logger.warning("Exceeded buffer space")
-                                else:
-                                    heights_buffer[count:count+num] = retrievals
-                                    coords_buffer[count:count+num] = result.get('coords')
-                                    count += num
+        # Worker and Queue logic
+        result_queue = multiprocessing.Queue()
+        workers = []
+        try:
+            for _ in range(self.config.n_workers):
+                p = multiprocessing.Process(
+                    target=self._worker_job,
+                    args=(column_extractor, column_iterator.queue, result_queue))
+                workers.append(p)
+                p.start()
 
-                        pbar.update(1)
-            finally:
-                column_iterator.close()
-                for p in workers:
-                    p.join(timeout=10)
-                for p in workers:
-                    if p.is_alive():
-                        logger.warning("Terminating unresponsive worker %s", p.pid)
-                        p.terminate()
-                
-            if count == 0:
-                 logger.warning("No valid points retrieved. Process aborting.")
-                 # Return empty result with correct transform
-                 ref_band = self.config.reference_band
-                 ref_shape = scene.bands[ref_band].shape
-                 actual_res = abs(scene.transform.a)
-                 ref_res = BAND_RESOLUTIONS[ref_band]
-                 out_stride = self.config.grid_resolution or self.config.stride
-                 geo_pixel_size = out_stride * actual_res / ref_res
-                 t = Affine(geo_pixel_size, 0, scene.transform.c, 0, -geo_pixel_size, scene.transform.f)
-                 return CloudHeightGridData(data=None, transform=t, crs=scene.crs)
+            total_columns = len(column_iterator)
+            stall_timeout = self.config.stall_timeout
+            with tqdm(total=total_columns, desc="Processing Columns") as pbar:
+                for done in range(total_columns):
+                    try:
+                        result = result_queue.get(timeout=stall_timeout)
+                    except queue.Empty:
+                        # No result for stall_timeout seconds. A process that
+                        # died holding the queue's internal lock leaves every
+                        # survivor blocked in get() with nothing raised, so
+                        # waiting longer cannot recover it - abort the scene
+                        # and let the caller move on to the next one.
+                        self._report_stall(
+                            column_iterator, workers, done, total_columns,
+                            stall_timeout)
+                        raise RuntimeError(
+                            f"Cloud-height retrieval stalled after "
+                            f"{done}/{total_columns} columns "
+                            f"(no result for {stall_timeout:.0f}s)")
+                    if 'error' in result:
+                        logger.error(result['error'])
+                    else:
+                        retrievals = result.get('retrievals')
+                        if retrievals and len(retrievals) > 0:
+                            num = len(retrievals)
+                            if count + num > max_points:
+                                logger.warning("Exceeded buffer space")
+                            else:
+                                heights_buffer[count:count+num] = retrievals
+                                coords_buffer[count:count+num] = result.get('coords')
+                                count += num
 
-            final_heights = heights_buffer[:count]
-            final_coords = coords_buffer[:count]
+                    pbar.update(1)
+        finally:
+            column_iterator.close()
+            for p in workers:
+                p.join(timeout=10)
+            for p in workers:
+                if p.is_alive():
+                    logger.warning("Terminating unresponsive worker %s", p.pid)
+                    p.terminate()
+
+        if count == 0:
+             logger.warning("No valid points retrieved. Process aborting.")
+             # Return empty result with correct transform
+             ref_band = self.config.reference_band
+             ref_shape = scene.bands[ref_band].shape
+             actual_res = abs(scene.transform.a)
+             ref_res = BAND_RESOLUTIONS[ref_band]
+             out_stride = self.config.grid_resolution or self.config.stride
+             geo_pixel_size = out_stride * actual_res / ref_res
+             t = Affine(geo_pixel_size, 0, scene.transform.c, 0, -geo_pixel_size, scene.transform.f)
+             return CloudHeightGridData(data=None, transform=t, crs=scene.crs)
+
+        final_heights = heights_buffer[:count]
+        final_coords = coords_buffer[:count]
 
         # Post-Processing
         final_gridded_heights = self._smooth_and_grid(final_heights, final_coords, scene, mask_array)
@@ -216,22 +213,30 @@ class CloudHeightProcessor(BaseProcessor):
         if not dead and not column_iterator.process.is_alive():
             logger.error("  the producer exited without sending its sentinels")
 
-    def _worker_job(self, data_queue, result_queue):
+    def _worker_job(self, extractor, data_queue, result_queue):
+        """Build and process columns until the sentinel arrives.
+
+        Every column index yields exactly one result, or the main loop's count
+        never balances. A column that cannot be built counts as empty, as it
+        did when a single producer process built them all.
+        """
         while True:
-            path = data_queue.get()
-            if path is None: break
-            if path == "EMPTY_COLUMN":
+            idx = data_queue.get()
+            if idx is None:
+                break
+            try:
+                col = extractor[idx]
+            except Exception:
+                logger.exception("Column %d could not be built; sending it as empty", idx)
+                col = None
+            if col is None:
                 result_queue.put({'retrievals': [], 'coords': []})
                 continue
             try:
-                with open(path, 'rb') as f:
-                    col = pickle.load(f)
                 retrievals, retrieved_coords = self._processColumn(col)
                 result_queue.put({'retrievals': retrievals, 'coords': retrieved_coords})
             except Exception as e:
-                result_queue.put({'error': str(e)})
-            finally:
-                if os.path.exists(path): os.remove(path)
+                result_queue.put({'error': f"column {idx}: {e}"})
 
     def _processColumn(self, column, brightness_mask=True):
         """
@@ -282,11 +287,85 @@ class CloudHeightProcessor(BaseProcessor):
         return retrievals, retrieved_coords
     
     def _correlateAtHeights(self, footprint_bands, centre, direction):
+        """Correlation score at every candidate height for one window centre.
+
+        Same scores as calling ``_correlateAtHeight`` once per height (to
+        ~1e-15), but all heights are evaluated together:
+
+        * each band's normalised patch is computed once per distinct start row,
+          not once per height -- neighbouring heights mostly share rows;
+        * the sum over band pairs uses
+              sum_{i<j} <P_i, P_j>_K = (<S, S>_K - sum_i <P_i, P_i>_K) / 2,
+          with S = sum_i P_i, so the cost grows with the number of bands, not
+          with the number of pairs;
+        * heights whose patch starts coincide in every band are scored once
+          and share the result, so tied heights stay exactly tied, which
+          ``tie_break`` relies on.
+        """
+        names = list(footprint_bands.keys())
+        offsets = self._height_offsets(names, direction)
         along_track_size = self.config.convolved_size_along_track // self.config.along_track_resolution
-        scores = [self._correlateAtHeight(footprint_bands, centre, along_track_size, h, direction) for h in self.config.heights]
-        return np.array(scores)
+        scores = np.zeros(len(offsets))
+
+        # _correlateAtHeight skips a band whose offset is NaN.
+        use = np.isfinite(offsets).all(axis=0)
+        data = [footprint_bands[n] for n, u in zip(names, use) if u]
+        n_pairs = len(data) * (len(data) - 1) / 2
+        if n_pairs == 0:
+            return scores
+
+        # Same arithmetic and rounding as _correlateAtHeight, all heights at once.
+        raw_start = (centre - along_track_size / 2) - offsets[:, use]
+        if self.config.offset_rounding == "nearest":
+            raw_start = np.round(raw_start)          # half-to-even, like round()
+        starts = raw_start.astype(np.int64)          # truncates toward zero, like int()
+
+        # A height where any band's patch leaves the column scores 0.
+        rows = np.array([d.shape[0] for d in data])
+        valid = ((starts >= 0) & (starts + along_track_size <= rows)).all(axis=1)
+        if not valid.any():
+            return scores
+
+        start_sets, which_set = np.unique(starts[valid], axis=0, return_inverse=True)
+        which_set = which_set.reshape(-1)
+        kernel = self.gaussian_kernel
+        window = np.arange(along_track_size)
+        patch_sum = np.zeros((len(start_sets),) + kernel.shape)
+        self_terms = np.zeros(len(start_sets))
+        for b, band in enumerate(data):
+            band_starts, which = np.unique(start_sets[:, b], return_inverse=True)
+            which = which.reshape(-1)
+            patches = band[band_starts[:, None] + window]      # (n_starts, along, across)
+            mean = patches.mean(axis=(1, 2), keepdims=True)
+            std = patches.std(axis=(1, 2), keepdims=True)
+            patches = patches - mean
+            np.divide(patches, std, out=patches, where=std > 0)   # std == 0: mean-subtracted only
+            self_terms += np.einsum("nyx,nyx,yx->n", patches, patches, kernel)[which]
+            patch_sum += patches[which]
+
+        pair_sum = (np.einsum("nyx,nyx,yx->n", patch_sum, patch_sum, kernel) - self_terms) / 2
+        scores[valid] = (pair_sum / kernel.size / n_pairs)[which_set]
+        return scores
+
+    def _height_offsets(self, band_names, direction):
+        """Patch offsets in along-track cells, shape (n_heights, n_bands).
+
+        Row k is exactly what ``_correlateAtHeight`` computes for height k, so
+        the rounded patch starts agree. Cached: it depends only on the band list
+        and the detector direction.
+        """
+        key = (tuple(band_names), direction)
+        if key not in self._offset_cache:
+            offsets = np.stack([
+                heightsToOffsets([h] * len(band_names), band_names,
+                                 pixel_size=self.config.along_track_resolution)
+                for h in self.config.heights])
+            self._offset_cache[key] = -offsets if direction == 'up' else offsets
+        return self._offset_cache[key]
 
     def _correlateAtHeight(self, footprint_bands, centre, along_track_size, height, direction):
+        """Score at ONE height. The reference that ``_correlateAtHeights`` must
+        reproduce; the pipeline no longer calls it, diagnostics and tests do."""
         pixel_size = self.config.along_track_resolution
         offsets = heightsToOffsets([height] * len(footprint_bands), footprint_bands.keys(), pixel_size=pixel_size)
         if direction == 'up': offsets = -offsets
@@ -348,8 +427,7 @@ class CloudHeightProcessor(BaseProcessor):
         """
         logger.info("Smoothing and gridding points...")
 
-        retrievalcube = RetrievalCube(heights, coords, self.config)
-        retrievalcube.createRtree()
+        retrievalcube = RetrievalCube(heights, coords, self.config)   # drops NaN retrievals
 
         grid_stride = self.config.grid_resolution or self.config.stride
         smoothing_sigma = self.config.spatial_smoothing_sigma
@@ -362,8 +440,6 @@ class CloudHeightProcessor(BaseProcessor):
 
         grid_x, grid_y = np.meshgrid(np.arange(0, width_m, grid_stride), np.arange(0, height_m, grid_stride))
         grid_points = np.vstack([grid_x.ravel(), grid_y.ravel()]).T
-
-        smoothed_scores_list = []
 
         # Determine valid grid points based on mask
         valid_mask_indices = np.ones(len(grid_points), dtype=bool)
@@ -380,39 +456,10 @@ class CloudHeightProcessor(BaseProcessor):
              
              valid_mask_indices = mask_array[idx_y, idx_x] > 0
         
-        with tqdm(total=len(grid_points), desc="Smoothing points") as pbar:
-            for i, point in enumerate(grid_points):
-                # Skip if masked out (clear sky)
-                if not valid_mask_indices[i]:
-                    smoothed_scores_list.append(np.nan * np.ones_like(self.config.heights))
-                    pbar.update(1)
-                    continue
+        smoothed_scores = self._smooth_scores(
+            retrievalcube.retrievals, retrievalcube.coords, grid_points,
+            valid_mask_indices, smoothing_sigma)
 
-                coords_found, scores = retrievalcube.queryRadius(point, smoothing_sigma * 2)
-                
-                if len(coords_found) == 0:
-                    smoothed_scores_list.append(np.nan * np.ones_like(self.config.heights))
-                    pbar.update(1)
-                    continue
-
-                dists = np.linalg.norm(coords_found - point, axis=1)
-
-                if np.min(dists) < smoothing_sigma * 1.5:
-                    confs = np.max(scores, axis=1)**2
-                    weights = np.exp(-0.5 * (dists / smoothing_sigma)**2) * confs
-                    
-                    if np.sum(weights) > 0:
-                        weights /= np.sum(weights)
-                        smoothed_value = np.sum(scores * weights[:, np.newaxis], axis=0)
-                        smoothed_scores_list.append(smoothed_value)
-                    else:
-                        smoothed_scores_list.append(np.nan * np.ones_like(self.config.heights))
-                else:
-                    smoothed_scores_list.append(np.nan * np.ones_like(self.config.heights))
-                pbar.update(1)
-
-        smoothed_scores = np.array(smoothed_scores_list)
-        
         # Mask where all correlations were NaN (to avoid ValueError in nanargmax)
         all_nan_mask = np.all(np.isnan(smoothed_scores), axis=1)
         
@@ -451,6 +498,57 @@ class CloudHeightProcessor(BaseProcessor):
         extra = [np.where(invalid, np.nan, b).astype(np.float32) for b in extra]
         stack = np.stack([final_gridded_heights, *extra])
         return stack.reshape((stack.shape[0],) + grid_y.shape)
+
+    @staticmethod
+    def _smooth_scores(scores, coords, grid_points, valid, sigma):
+        """Weighted mean score curve at each grid point.
+
+        The neighbours of grid point g are the retrievals inside the square of
+        half-width 2*sigma around g, and retrieval i is weighted by
+        exp(-d_i^2 / 2 sigma^2) * max(score_i)^2. A point is NaN when it is
+        masked out, has no neighbour, has none closer than 1.5*sigma, or its
+        weights sum to zero. This is the R-tree box query, one grid point at a
+        time, that it replaces, built instead as one sparse
+        (grid point x retrieval) weight matrix.
+
+        Args:
+            scores: (n_retrievals, n_heights) score curves, NaN-free.
+            coords: (n_retrievals, 2) retrieval positions in metres.
+            grid_points: (n_points, 2) output grid positions in metres.
+            valid: (n_points,) bool, False where the mask says clear.
+            sigma: smoothing sigma in metres.
+
+        Returns:
+            (n_points, n_heights) smoothed scores, float64.
+        """
+        out = np.full((len(grid_points), scores.shape[1]), np.nan)
+        cells = np.flatnonzero(valid)
+        if len(scores) == 0 or len(cells) == 0:
+            return out
+
+        # Fixed order, so the sums do not depend on which worker finished first.
+        order = np.lexsort((coords[:, 1], coords[:, 0]))
+        scores, coords = scores[order], coords[order]
+
+        points = grid_points[cells]
+        neighbours = cKDTree(coords).query_ball_point(points, r=2 * sigma, p=np.inf)
+        counts = np.fromiter(map(len, neighbours), dtype=np.int64, count=len(neighbours))
+        cols = np.fromiter(itertools.chain.from_iterable(neighbours), dtype=np.int64,
+                           count=counts.sum())
+        rows = np.repeat(np.arange(len(cells)), counts)
+
+        dists = np.linalg.norm(coords[cols] - points[rows], axis=1)
+        confs = np.max(scores, axis=1) ** 2
+        weights = sparse.csr_matrix(
+            (np.exp(-0.5 * (dists / sigma) ** 2) * confs[cols], (rows, cols)),
+            shape=(len(cells), len(scores)))
+        weight_sum = np.asarray(weights.sum(axis=1)).ravel()
+        nearest = np.full(len(cells), np.inf)
+        np.minimum.at(nearest, rows, dists)
+
+        ok = (counts > 0) & (nearest < sigma * 1.5) & (weight_sum > 0)
+        out[cells[ok]] = (weights[ok] @ scores) / weight_sum[ok, None]
+        return out
 
     def _tread_centre(self, scores, first_max_idx):
         """Midpoint of the tied run of heights that share the winning score.

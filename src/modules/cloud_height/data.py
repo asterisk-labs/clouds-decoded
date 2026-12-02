@@ -1,12 +1,8 @@
 import logging
-import os
 import numpy as np
 import rasterio as rio
 from scipy.interpolate import RegularGridInterpolator
-import time
 from multiprocessing import Queue, Process
-import uuid
-import pickle
 import rtree
 
 from clouds_decoded.data import Sentinel2Scene
@@ -104,9 +100,8 @@ class ColumnExtractor:
         self.angle = scene.image_azimuth
         self.conf = conf
         self.mask = mask
-        self.band_interpolators = self.getBandInterpolators(self.bands) 
-        self.footprint_interpolators = self.getFootprintInterpolators(self.footprints)
-        
+        self.band_interpolators = self.getBandInterpolators(self.bands)
+
         if self.mask is not None:
              self.mask_interpolator = self.getMaskInterpolator(self.mask)
         else:
@@ -162,24 +157,6 @@ class ColumnExtractor:
                 fill_value=np.nan,
                 bounds_error=False,
                 method='linear'
-            )
-        return interpolators
-    
-    def getFootprintInterpolators(self,footprints):
-        """
-        Get interpolators for the footprints
-        """
-        assert isinstance(footprints, dict), "Footprints must be a dictionary"
-        interpolators = {}
-        for band in footprints.keys():
-            interpolators[band] = RegularGridInterpolator((
-                    np.arange(footprints[band].shape[0]) * BAND_RESOLUTIONS[band],
-                    np.arange(footprints[band].shape[1]) * BAND_RESOLUTIONS[band]
-                ), 
-                footprints[band], 
-                fill_value=np.nan,
-                bounds_error=False, 
-                method='nearest'
             )
         return interpolators
     
@@ -263,22 +240,51 @@ class ColumnExtractor:
         points = np.moveaxis(points,0,-1)
         return points
     
-    def getFootprintID(self,points):
-        sparse_points = points
-        id = None
-        for band in self.footprints.keys():
-            interpolator = self.footprint_interpolators[band]
-            col_footprint_ids = interpolator((sparse_points[1].flatten(),sparse_points[0].flatten()))
-            present_ids = np.unique(col_footprint_ids[~np.isnan(col_footprint_ids)])
+    def getFootprintID(self, points):
+        """The detector ID shared by every point of the column, or None.
 
-            if present_ids.size != 1:
+        None when the column lies wholly outside the footprint rasters, when it
+        touches more than one ID in any band, or when the bands disagree.
+        Points outside a raster are ignored, as before.
+
+        Looks each point up by index arithmetic (``_nearest_index``) and tests
+        min == max, instead of a 'nearest' RegularGridInterpolator plus
+        np.unique. Same answer, ~5x faster; this was the costliest part of
+        building a column, and the interpolators held float64 copies of every
+        footprint raster (~5 GB for a 13-band tile).
+        """
+        ys, xs = points[1].ravel(), points[0].ravel()
+        fid = None
+        for band, footprint in self.footprints.items():
+            res = BAND_RESOLUTIONS[band]
+            iy = self._nearest_index(ys, footprint.shape[0], res)
+            ix = self._nearest_index(xs, footprint.shape[1], res)
+            inside = (iy >= 0) & (ix >= 0)
+            if not inside.any():
                 return None
-            
-            if id is None:
-                id = present_ids[0]
-            elif id != present_ids[0]:
+            ids = footprint[iy[inside], ix[inside]]
+            lo = ids.min()
+            if lo != ids.max():
                 return None
-        return id
+            if fid is None:
+                fid = float(lo)
+            elif fid != lo:
+                return None
+        return fid
+
+    @staticmethod
+    def _nearest_index(coord, n, res):
+        """Index of the nearest of n samples at 0, res, 2*res, ...; -1 outside.
+
+        Matches RegularGridInterpolator(method='nearest', bounds_error=False):
+        outside means beyond the first or last sample (not half a pixel past
+        it), and a point exactly half-way goes to the lower index.
+        """
+        f = coord / res
+        i = np.clip(np.floor(f), 0, max(n - 2, 0)).astype(np.int64)
+        idx = i + ((f - i) > 0.5)
+        idx[(coord < 0) | (coord > (n - 1) * res)] = -1
+        return idx
 
 
     def __getitem__(self,idx):
@@ -299,53 +305,29 @@ class ColumnExtractor:
             yield self[i]
 
 class ColumnIterator:
-    def __init__(self, extractor, n_workers, temp_dir, max_queue_size=None):
+    def __init__(self, extractor, n_workers, max_queue_size=None):
         if max_queue_size is None:
             max_queue_size = n_workers * 2
         self.length = len(extractor)
-        self.extractor = extractor
-        self.temp_dir = temp_dir 
         self.queue = Queue(maxsize=max_queue_size)
         self.process = Process(target=self._worker, args=(self.queue, n_workers))
         self.process.start()
 
     def _worker(self, queue, n_workers):
-        """Produce one queue item per column.
+        """Produce one queue item per column: its index.
+
+        The consumers build the columns themselves (see
+        ``CloudHeightProcessor._worker_job``). Building them here, in this one
+        process, capped the whole retrieval at ~1 column/s and pickled ~90 MB
+        per column through a temp dir.
 
         Every exit path must send the sentinels, or the consumers block for
         ever: they only stop on None, and the main loop only stops once it has
-        counted one result per column. A column that cannot be built is sent as
-        EMPTY_COLUMN so the count still balances.
+        counted one result per column.
         """
         try:
             for i in range(self.length):
-                try:
-                    column = self.extractor[i]
-                except Exception:
-                    logger.exception(
-                        "Column %d could not be built; sending it as empty", i)
-                    column = None
-
-                while queue.full():
-                    time.sleep(0.1)  # Wait for space in the queue
-
-                if column is not None:
-                    filename = f"column_{uuid.uuid4()}.pkl"
-                    column_path = os.path.join(self.temp_dir, filename)
-
-                    try:
-                        with open(column_path, 'wb') as f:
-                            pickle.dump(column, f)
-                    except Exception:
-                        logger.exception(
-                            "Column %d could not be written to %s; "
-                            "sending it as empty", i, self.temp_dir)
-                        queue.put("EMPTY_COLUMN")
-                        continue
-
-                    queue.put(column_path)
-                else:
-                    queue.put("EMPTY_COLUMN")
+                queue.put(i)        # blocks while the queue is full
         finally:
             for _ in range(n_workers):
                 queue.put(None)
