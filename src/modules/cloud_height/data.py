@@ -107,19 +107,19 @@ class ColumnExtractor:
 
         # Every worker reads the whole scene, so it lives in shared memory and
         # each worker attaches to it rather than getting a copy, whatever the
-        # start method (see shared_arrays.py). The bands and mask are stored as
-        # the float64 arrays RegularGridInterpolator would otherwise make from
-        # the integer rasters (scipy converts any non-float array), so the
-        # interpolators wrap the shared block directly and give the same values.
-        # The footprints are only indexed (getFootprintID), so they keep their
-        # dtype.
+        # start method (see shared_arrays.py). The bands are stored as the
+        # float64 arrays RegularGridInterpolator would otherwise make from the
+        # integer rasters (scipy converts any non-float array), so the
+        # interpolators wrap the shared blocks directly and give the same
+        # values. The mask and footprints are only looked up at the nearest
+        # pixel (maskAt, getFootprintID), so they keep their own dtype.
         self._shared = {}
         try:
             self.bands = {b: self._share(f"band:{b}", data, _interp_dtype(data))
                           for b, data in bands.items()}
             self.footprints = {b: self._share(f"footprint:{b}", fp)
                                for b, fp in scene.footprints.items()}
-            self.mask = None if mask is None else self._share("mask", mask, _interp_dtype(mask))
+            self.mask = None if mask is None else self._share("mask", mask)
             self._build_interpolators()
         except BaseException:
             self.release()      # e.g. shared memory full: free what was made so far
@@ -133,6 +133,7 @@ class ColumnExtractor:
         self.reference_band = conf.reference_band
         self.unrotated_origin_column, self.col_shape = self.getUnrotatedOriginColumn()
         self.rotation = RotationTransform(self.angle)
+        self.mask_res = None if self.mask is None else self.getMaskPixelSize()
 
     def _share(self, key, values, dtype=None):
         """Copy ``values`` into a shared block and return the block's array."""
@@ -140,12 +141,8 @@ class ColumnExtractor:
         return self._shared[key].array
 
     def _build_interpolators(self):
-        """(Re)build the readers on the shared arrays. Cheap: nothing is copied."""
+        """(Re)build the band readers on the shared arrays. Cheap: nothing is copied."""
         self.band_interpolators = self.getBandInterpolators(self.bands)
-        if self.mask is not None:
-            self.mask_interpolator = self.getMaskInterpolator(self.mask)
-        else:
-            self.mask_interpolator = None
 
     def __getstate__(self):
         # Sent to each worker when it is started by spawn or forkserver (a
@@ -153,7 +150,7 @@ class ColumnExtractor:
         # blocks pickle as their names; the arrays and interpolators that view
         # them are left out and rebuilt on the other side.
         state = self.__dict__.copy()
-        for k in ("bands", "footprints", "mask", "band_interpolators", "mask_interpolator"):
+        for k in ("bands", "footprints", "mask", "band_interpolators"):
             state.pop(k, None)
         return state
 
@@ -173,7 +170,7 @@ class ColumnExtractor:
         not be closed.
         """
         self.bands = self.footprints = self.mask = None
-        self.band_interpolators = self.mask_interpolator = None
+        self.band_interpolators = None
         for s in self._shared.values():
             s.release()
         self._shared = {}
@@ -222,32 +219,33 @@ class ColumnExtractor:
             )
         return interpolators
     
-    def getMaskInterpolator(self, mask):
-        """
-        Get interpolator for the binary cloud mask.
-        Infers the mask resolution from the scene extent and mask shape,
-        so it works correctly regardless of the mask's native resolution.
-        """
-        # Compute scene extent from the reference band
-        ref_band = getattr(self, 'reference_band', self.conf.reference_band)
-        ref_res = getattr(self, 'original_resolution', BAND_RESOLUTIONS[ref_band])
-        ref_shape = self.bands[ref_band].shape
-        scene_extent_y = ref_shape[0] * ref_res
-        scene_extent_x = ref_shape[1] * ref_res
+    def getMaskPixelSize(self):
+        """Mask pixel size in metres, (y, x).
 
-        # Derive mask pixel size from the scene extent and mask dimensions
-        mask_res_y = scene_extent_y / mask.shape[0]
-        mask_res_x = scene_extent_x / mask.shape[1]
+        Inferred from the scene extent and the mask's shape, so a mask at any
+        resolution lines up with the bands.
+        """
+        ref_res = BAND_RESOLUTIONS[self.conf.reference_band]
+        ref_shape = self.bands[self.conf.reference_band].shape
+        return (ref_shape[0] * ref_res / self.mask.shape[0],
+                ref_shape[1] * ref_res / self.mask.shape[1])
 
-        return RegularGridInterpolator((
-                np.arange(mask.shape[0]) * mask_res_y,
-                np.arange(mask.shape[1]) * mask_res_x
-            ),
-            mask,
-            fill_value=0, # Assume clear if out of bounds
-            bounds_error=False,
-            method='nearest' # Binary mask, so nearest neighbor
-        )
+    def maskAt(self, points):
+        """Cloudy (True) or clear at each point: is the nearest mask pixel > 0.5.
+
+        Points outside the mask count as clear. The mask is looked up directly,
+        like the footprints in getFootprintID; this used to be a 'nearest'
+        RegularGridInterpolator, which gives the same answer but keeps a float64
+        copy of the mask.
+        """
+        ys, xs = points[1].ravel(), points[0].ravel()
+        res_y, res_x = self.mask_res
+        iy = self._nearest_index(ys, self.mask.shape[0], res_y)
+        ix = self._nearest_index(xs, self.mask.shape[1], res_x)
+        inside = (iy >= 0) & (ix >= 0)
+        cloudy = np.zeros(ys.shape, dtype=bool)
+        cloudy[inside] = self.mask[iy[inside], ix[inside]] > 0.5
+        return cloudy
 
     def getUnrotatedOriginColumn(self):
         """
@@ -288,11 +286,8 @@ class ColumnExtractor:
             rotated_bands[band] = rotated_band
 
         rotated_mask = None
-        if self.mask_interpolator is not None:
-             rotated_mask = self.mask_interpolator((points[1].flatten(), points[0].flatten()))
-             rotated_mask = rotated_mask.reshape(self.col_shape)
-             # Binarize again just in case interpolation did something weird
-             rotated_mask = (rotated_mask > 0.5).astype(bool)
+        if self.mask is not None:
+            rotated_mask = self.maskAt(points).reshape(self.col_shape)
 
         points = self.reshapePointsToArr(points,self.col_shape)
         return Column(rotated_bands,points,footprint_id, mask=rotated_mask)
