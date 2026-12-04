@@ -85,15 +85,16 @@ class CloudHeightProcessor(BaseProcessor):
         coords_buffer = np.zeros((max_points, 2), dtype=np.float32)
         count = 0
 
-        # The workers build their own columns from this extractor, which they
-        # inherit when forked; the queue carries only column indices.
+        # The workers build their own columns from this extractor; the queue
+        # carries only column indices. Its scene data is in shared memory, so
+        # every worker uses the same copy whether it is forked (inherits the
+        # extractor) or spawned (unpickles it as the names of the shared blocks).
         column_extractor = ColumnExtractor(scene, self.config, mask=mask_array)
-        column_iterator = ColumnIterator(column_extractor, n_workers=self.config.n_workers)
-
-        # Worker and Queue logic
+        column_iterator = None
         result_queue = multiprocessing.Queue()
         workers = []
         try:
+            column_iterator = ColumnIterator(column_extractor, n_workers=self.config.n_workers)
             for _ in range(self.config.n_workers):
                 p = multiprocessing.Process(
                     target=self._worker_job,
@@ -135,13 +136,17 @@ class CloudHeightProcessor(BaseProcessor):
 
                     pbar.update(1)
         finally:
-            column_iterator.close()
+            if column_iterator is not None:
+                column_iterator.close()
             for p in workers:
                 p.join(timeout=10)
             for p in workers:
                 if p.is_alive():
                     logger.warning("Terminating unresponsive worker %s", p.pid)
                     p.terminate()
+            # Frees the shared scene data. Runs on every exit path (including
+            # the stall error) so no block is left behind in shared memory.
+            column_extractor.release()
 
         if count == 0:
              logger.warning("No valid points retrieved. Process aborting.")
@@ -220,6 +225,12 @@ class CloudHeightProcessor(BaseProcessor):
         never balances. A column that cannot be built counts as empty, as it
         did when a single producer process built them all.
         """
+        try:
+            self._build_and_process(extractor, data_queue, result_queue)
+        finally:
+            extractor.release()     # this worker's handle only; the main process frees the data
+
+    def _build_and_process(self, extractor, data_queue, result_queue):
         while True:
             idx = data_queue.get()
             if idx is None:

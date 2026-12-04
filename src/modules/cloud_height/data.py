@@ -8,8 +8,14 @@ import rtree
 from clouds_decoded.data import Sentinel2Scene
 from clouds_decoded.constants import BAND_RESOLUTIONS
 from .physics import RotationTransform
+from .shared_arrays import SharedArray
 
 logger = logging.getLogger(__name__)
+
+
+def _interp_dtype(values):
+    """The dtype RegularGridInterpolator keeps ``values`` in: float64 unless already float."""
+    return None if np.issubdtype(np.asarray(values).dtype, np.inexact) else np.float64
 
 
 class Column:
@@ -93,20 +99,32 @@ class ColumnExtractor:
                     f"cloud_height needs >=2 bands present in the scene; "
                     f"config asked for {wanted}, scene has {sorted(scene.bands)}"
                 )
-            self.bands = {b: scene.bands[b] for b in keep}
+            bands = {b: scene.bands[b] for b in keep}
         else:
-            self.bands = scene.bands
-        self.footprints = scene.footprints
+            bands = scene.bands
         self.angle = scene.image_azimuth
         self.conf = conf
-        self.mask = mask
-        self.band_interpolators = self.getBandInterpolators(self.bands)
 
-        if self.mask is not None:
-             self.mask_interpolator = self.getMaskInterpolator(self.mask)
-        else:
-             self.mask_interpolator = None
-             
+        # Every worker reads the whole scene, so it lives in shared memory and
+        # each worker attaches to it rather than getting a copy, whatever the
+        # start method (see shared_arrays.py). The bands and mask are stored as
+        # the float64 arrays RegularGridInterpolator would otherwise make from
+        # the integer rasters (scipy converts any non-float array), so the
+        # interpolators wrap the shared block directly and give the same values.
+        # The footprints are only indexed (getFootprintID), so they keep their
+        # dtype.
+        self._shared = {}
+        try:
+            self.bands = {b: self._share(f"band:{b}", data, _interp_dtype(data))
+                          for b, data in bands.items()}
+            self.footprints = {b: self._share(f"footprint:{b}", fp)
+                               for b, fp in scene.footprints.items()}
+            self.mask = None if mask is None else self._share("mask", mask, _interp_dtype(mask))
+            self._build_interpolators()
+        except BaseException:
+            self.release()      # e.g. shared memory full: free what was made so far
+            raise
+
         self.original_resolution = BAND_RESOLUTIONS[conf.reference_band]
         self.along_track_resolution = conf.along_track_resolution
         self.across_track_resolution = conf.across_track_resolution
@@ -115,6 +133,50 @@ class ColumnExtractor:
         self.reference_band = conf.reference_band
         self.unrotated_origin_column, self.col_shape = self.getUnrotatedOriginColumn()
         self.rotation = RotationTransform(self.angle)
+
+    def _share(self, key, values, dtype=None):
+        """Copy ``values`` into a shared block and return the block's array."""
+        self._shared[key] = SharedArray.copy_of(values, dtype)
+        return self._shared[key].array
+
+    def _build_interpolators(self):
+        """(Re)build the readers on the shared arrays. Cheap: nothing is copied."""
+        self.band_interpolators = self.getBandInterpolators(self.bands)
+        if self.mask is not None:
+            self.mask_interpolator = self.getMaskInterpolator(self.mask)
+        else:
+            self.mask_interpolator = None
+
+    def __getstate__(self):
+        # Sent to each worker when it is started by spawn or forkserver (a
+        # forked worker inherits the object and never pickles it). The shared
+        # blocks pickle as their names; the arrays and interpolators that view
+        # them are left out and rebuilt on the other side.
+        state = self.__dict__.copy()
+        for k in ("bands", "footprints", "mask", "band_interpolators", "mask_interpolator"):
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        arrays = {k: s.array for k, s in self._shared.items()}
+        self.bands = {k.split(":", 1)[1]: a for k, a in arrays.items() if k.startswith("band:")}
+        self.footprints = {k.split(":", 1)[1]: a for k, a in arrays.items() if k.startswith("footprint:")}
+        self.mask = arrays.get("mask")
+        self._build_interpolators()
+
+    def release(self):
+        """Let go of the shared scene data; the extractor is unusable afterwards.
+
+        The process that built the extractor frees the memory; a worker only
+        drops its own handle. The views are dropped first, or the blocks could
+        not be closed.
+        """
+        self.bands = self.footprints = self.mask = None
+        self.band_interpolators = self.mask_interpolator = None
+        for s in self._shared.values():
+            s.release()
+        self._shared = {}
 
     def getBandInterpolators(self,bands):
         """
@@ -310,10 +372,14 @@ class ColumnIterator:
             max_queue_size = n_workers * 2
         self.length = len(extractor)
         self.queue = Queue(maxsize=max_queue_size)
-        self.process = Process(target=self._worker, args=(self.queue, n_workers))
+        # A static target, so that starting the producer under spawn pickles
+        # only these arguments, not this object (which holds the Process).
+        self.process = Process(target=ColumnIterator._worker,
+                               args=(self.queue, self.length, n_workers))
         self.process.start()
 
-    def _worker(self, queue, n_workers):
+    @staticmethod
+    def _worker(queue, length, n_workers):
         """Produce one queue item per column: its index.
 
         The consumers build the columns themselves (see
@@ -326,7 +392,7 @@ class ColumnIterator:
         counted one result per column.
         """
         try:
-            for i in range(self.length):
+            for i in range(length):
                 queue.put(i)        # blocks while the queue is full
         finally:
             for _ in range(n_workers):
