@@ -1,9 +1,7 @@
 import logging
 import numpy as np
-import rasterio as rio
 from scipy.interpolate import RegularGridInterpolator
 from multiprocessing import Queue, Process
-import rtree
 
 from clouds_decoded.data import Sentinel2Scene
 from clouds_decoded.constants import BAND_RESOLUTIONS
@@ -36,7 +34,6 @@ class RetrievalCube:
         self.conf = conf
         self.retrievals = retrievals
         self.coords = coords
-        self.ids = np.arange(len(retrievals))
         self.clean_nans()
 
     def clean_nans(self):
@@ -46,38 +43,6 @@ class RetrievalCube:
         mask = ~np.any(np.isnan(self.retrievals),axis=1)
         self.retrievals = self.retrievals[mask]
         self.coords = self.coords[mask]
-        self.ids = self.ids[mask]
-        
-    def createRtree(self):
-        """
-        Create an R-tree (in X and Y) for the retrieval cube
-        """
-        def generate_points():
-            for id in range(len(self.ids)):
-                coord = self.coords[id]
-                retrieval = self.retrievals[id]
-                yield id, (coord[0], coord[1], coord[0], coord[1]), retrieval
-        
-        self.idx = rtree.index.Index(generate_points())
-
-    def getNearestRetrievals(self,point,N=1):
-        """
-        Get the nearest retrieval to a point
-        """
-        ids = list(self.idx.nearest(point,N))
-        return self.coords[ids], self.retrievals[ids]
-
-    
-    def queryRadius(self,point,radius):
-        """
-        Query the R-tree for all retrievals within a radius of a point
-        """
-        x_min = point[0] - radius
-        x_max = point[0] + radius
-        y_min = point[1] - radius
-        y_max = point[1] + radius
-        ids = list(self.idx.intersection((x_min, y_min, x_max, y_max)))
-        return self.coords[ids], self.retrievals[ids]
 
 class ColumnExtractor:
     def __init__(self, scene: Sentinel2Scene, conf, mask=None):
@@ -141,7 +106,7 @@ class ColumnExtractor:
         return self._shared[key].array
 
     def _build_interpolators(self):
-        """(Re)build the band readers on the shared arrays. Cheap: nothing is copied."""
+        """(Re)build the band interpolators on the shared arrays. Cheap: nothing is copied."""
         self.band_interpolators = self.getBandInterpolators(self.bands)
 
     def __getstate__(self):
@@ -395,16 +360,6 @@ class ColumnIterator:
         finally:
             for _ in range(n_workers):
                 queue.put(None)
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        column = self.queue.get()
-        if column is None:
-            self.process.join() 
-            raise StopIteration
-        return column
 
     def close(self):
         """Terminate the producer process if still running."""
