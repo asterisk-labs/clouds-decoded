@@ -335,11 +335,14 @@ class ColumnExtractor:
 
         Matches RegularGridInterpolator(method='nearest', bounds_error=False):
         outside means beyond the first or last sample (not half a pixel past
-        it), and a point exactly half-way goes to the lower index.
+        it), and a point exactly half-way goes to the lower index. The
+        fraction is computed as scipy does, (coord - lo) / (hi - lo); taking
+        coord / res - i instead can round the other way at a half-way point
+        when res is not a whole number.
         """
-        f = coord / res
-        i = np.clip(np.floor(f), 0, max(n - 2, 0)).astype(np.int64)
-        idx = i + ((f - i) > 0.5)
+        i = np.clip(np.floor(coord / res), 0, max(n - 2, 0)).astype(np.int64)
+        lo, hi = i * res, (i + 1) * res
+        idx = i + ((coord - lo) / (hi - lo) > 0.5)
         idx[(coord < 0) | (coord > (n - 1) * res)] = -1
         return idx
 
