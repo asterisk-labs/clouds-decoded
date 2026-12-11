@@ -24,7 +24,6 @@ dependencies = [
     "pyyaml",
     "scipy",
     "pyproj",
-    "rtree",
     "tqdm",
     "matplotlib",
     "platformdirs",

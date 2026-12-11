@@ -1,19 +1,19 @@
 import logging
-import os
 import numpy as np
-import rasterio as rio
 from scipy.interpolate import RegularGridInterpolator
-import time
 from multiprocessing import Queue, Process
-import uuid
-import pickle
-import rtree
 
 from clouds_decoded.data import Sentinel2Scene
 from clouds_decoded.constants import BAND_RESOLUTIONS
 from .physics import RotationTransform
+from .shared_arrays import SharedArray
 
 logger = logging.getLogger(__name__)
+
+
+def _interp_dtype(values):
+    """The dtype RegularGridInterpolator keeps ``values`` in: float64 unless already float."""
+    return None if np.issubdtype(np.asarray(values).dtype, np.inexact) else np.float64
 
 
 class Column:
@@ -34,7 +34,6 @@ class RetrievalCube:
         self.conf = conf
         self.retrievals = retrievals
         self.coords = coords
-        self.ids = np.arange(len(retrievals))
         self.clean_nans()
 
     def clean_nans(self):
@@ -44,38 +43,6 @@ class RetrievalCube:
         mask = ~np.any(np.isnan(self.retrievals),axis=1)
         self.retrievals = self.retrievals[mask]
         self.coords = self.coords[mask]
-        self.ids = self.ids[mask]
-        
-    def createRtree(self):
-        """
-        Create an R-tree (in X and Y) for the retrieval cube
-        """
-        def generate_points():
-            for id in range(len(self.ids)):
-                coord = self.coords[id]
-                retrieval = self.retrievals[id]
-                yield id, (coord[0], coord[1], coord[0], coord[1]), retrieval
-        
-        self.idx = rtree.index.Index(generate_points())
-
-    def getNearestRetrievals(self,point,N=1):
-        """
-        Get the nearest retrieval to a point
-        """
-        ids = list(self.idx.nearest(point,N))
-        return self.coords[ids], self.retrievals[ids]
-
-    
-    def queryRadius(self,point,radius):
-        """
-        Query the R-tree for all retrievals within a radius of a point
-        """
-        x_min = point[0] - radius
-        x_max = point[0] + radius
-        y_min = point[1] - radius
-        y_max = point[1] + radius
-        ids = list(self.idx.intersection((x_min, y_min, x_max, y_max)))
-        return self.coords[ids], self.retrievals[ids]
 
 class ColumnExtractor:
     def __init__(self, scene: Sentinel2Scene, conf, mask=None):
@@ -97,21 +64,32 @@ class ColumnExtractor:
                     f"cloud_height needs >=2 bands present in the scene; "
                     f"config asked for {wanted}, scene has {sorted(scene.bands)}"
                 )
-            self.bands = {b: scene.bands[b] for b in keep}
+            bands = {b: scene.bands[b] for b in keep}
         else:
-            self.bands = scene.bands
-        self.footprints = scene.footprints
+            bands = scene.bands
         self.angle = scene.image_azimuth
         self.conf = conf
-        self.mask = mask
-        self.band_interpolators = self.getBandInterpolators(self.bands) 
-        self.footprint_interpolators = self.getFootprintInterpolators(self.footprints)
-        
-        if self.mask is not None:
-             self.mask_interpolator = self.getMaskInterpolator(self.mask)
-        else:
-             self.mask_interpolator = None
-             
+
+        # Every worker reads the whole scene, so it lives in shared memory and
+        # each worker attaches to it rather than getting a copy, whatever the
+        # start method (see shared_arrays.py). The bands are stored as the
+        # float64 arrays RegularGridInterpolator would otherwise make from the
+        # integer rasters (scipy converts any non-float array), so the
+        # interpolators wrap the shared blocks directly and give the same
+        # values. The mask and footprints are only looked up at the nearest
+        # pixel (maskAt, getFootprintID), so they keep their own dtype.
+        self._shared = {}
+        try:
+            self.bands = {b: self._share(f"band:{b}", data, _interp_dtype(data))
+                          for b, data in bands.items()}
+            self.footprints = {b: self._share(f"footprint:{b}", fp)
+                               for b, fp in scene.footprints.items()}
+            self.mask = None if mask is None else self._share("mask", mask)
+            self._build_interpolators()
+        except BaseException:
+            self.release()      # e.g. shared memory full: free what was made so far
+            raise
+
         self.original_resolution = BAND_RESOLUTIONS[conf.reference_band]
         self.along_track_resolution = conf.along_track_resolution
         self.across_track_resolution = conf.across_track_resolution
@@ -120,6 +98,47 @@ class ColumnExtractor:
         self.reference_band = conf.reference_band
         self.unrotated_origin_column, self.col_shape = self.getUnrotatedOriginColumn()
         self.rotation = RotationTransform(self.angle)
+        self.mask_res = None if self.mask is None else self.getMaskPixelSize()
+
+    def _share(self, key, values, dtype=None):
+        """Copy ``values`` into a shared block and return the block's array."""
+        self._shared[key] = SharedArray.copy_of(values, dtype)
+        return self._shared[key].array
+
+    def _build_interpolators(self):
+        """(Re)build the band interpolators on the shared arrays. Cheap: nothing is copied."""
+        self.band_interpolators = self.getBandInterpolators(self.bands)
+
+    def __getstate__(self):
+        # Sent to each worker when it is started by spawn or forkserver (a
+        # forked worker inherits the object and never pickles it). The shared
+        # blocks pickle as their names; the arrays and interpolators that view
+        # them are left out and rebuilt on the other side.
+        state = self.__dict__.copy()
+        for k in ("bands", "footprints", "mask", "band_interpolators"):
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        arrays = {k: s.array for k, s in self._shared.items()}
+        self.bands = {k.split(":", 1)[1]: a for k, a in arrays.items() if k.startswith("band:")}
+        self.footprints = {k.split(":", 1)[1]: a for k, a in arrays.items() if k.startswith("footprint:")}
+        self.mask = arrays.get("mask")
+        self._build_interpolators()
+
+    def release(self):
+        """Let go of the shared scene data; the extractor is unusable afterwards.
+
+        The process that built the extractor frees the memory; a worker only
+        drops its own handle. The views are dropped first, or the blocks could
+        not be closed.
+        """
+        self.bands = self.footprints = self.mask = None
+        self.band_interpolators = None
+        for s in self._shared.values():
+            s.release()
+        self._shared = {}
 
     def getBandInterpolators(self,bands):
         """
@@ -165,50 +184,33 @@ class ColumnExtractor:
             )
         return interpolators
     
-    def getFootprintInterpolators(self,footprints):
-        """
-        Get interpolators for the footprints
-        """
-        assert isinstance(footprints, dict), "Footprints must be a dictionary"
-        interpolators = {}
-        for band in footprints.keys():
-            interpolators[band] = RegularGridInterpolator((
-                    np.arange(footprints[band].shape[0]) * BAND_RESOLUTIONS[band],
-                    np.arange(footprints[band].shape[1]) * BAND_RESOLUTIONS[band]
-                ), 
-                footprints[band], 
-                fill_value=np.nan,
-                bounds_error=False, 
-                method='nearest'
-            )
-        return interpolators
-    
-    def getMaskInterpolator(self, mask):
-        """
-        Get interpolator for the binary cloud mask.
-        Infers the mask resolution from the scene extent and mask shape,
-        so it works correctly regardless of the mask's native resolution.
-        """
-        # Compute scene extent from the reference band
-        ref_band = getattr(self, 'reference_band', self.conf.reference_band)
-        ref_res = getattr(self, 'original_resolution', BAND_RESOLUTIONS[ref_band])
-        ref_shape = self.bands[ref_band].shape
-        scene_extent_y = ref_shape[0] * ref_res
-        scene_extent_x = ref_shape[1] * ref_res
+    def getMaskPixelSize(self):
+        """Mask pixel size in metres, (y, x).
 
-        # Derive mask pixel size from the scene extent and mask dimensions
-        mask_res_y = scene_extent_y / mask.shape[0]
-        mask_res_x = scene_extent_x / mask.shape[1]
+        Inferred from the scene extent and the mask's shape, so a mask at any
+        resolution lines up with the bands.
+        """
+        ref_res = BAND_RESOLUTIONS[self.conf.reference_band]
+        ref_shape = self.bands[self.conf.reference_band].shape
+        return (ref_shape[0] * ref_res / self.mask.shape[0],
+                ref_shape[1] * ref_res / self.mask.shape[1])
 
-        return RegularGridInterpolator((
-                np.arange(mask.shape[0]) * mask_res_y,
-                np.arange(mask.shape[1]) * mask_res_x
-            ),
-            mask,
-            fill_value=0, # Assume clear if out of bounds
-            bounds_error=False,
-            method='nearest' # Binary mask, so nearest neighbor
-        )
+    def maskAt(self, points):
+        """Cloudy (True) or clear at each point: is the nearest mask pixel > 0.5.
+
+        Points outside the mask count as clear. The mask is looked up directly,
+        like the footprints in getFootprintID; this used to be a 'nearest'
+        RegularGridInterpolator, which gives the same answer but keeps a float64
+        copy of the mask.
+        """
+        ys, xs = points[1].ravel(), points[0].ravel()
+        res_y, res_x = self.mask_res
+        iy = self._nearest_index(ys, self.mask.shape[0], res_y)
+        ix = self._nearest_index(xs, self.mask.shape[1], res_x)
+        inside = (iy >= 0) & (ix >= 0)
+        cloudy = np.zeros(ys.shape, dtype=bool)
+        cloudy[inside] = self.mask[iy[inside], ix[inside]] > 0.5
+        return cloudy
 
     def getUnrotatedOriginColumn(self):
         """
@@ -249,11 +251,8 @@ class ColumnExtractor:
             rotated_bands[band] = rotated_band
 
         rotated_mask = None
-        if self.mask_interpolator is not None:
-             rotated_mask = self.mask_interpolator((points[1].flatten(), points[0].flatten()))
-             rotated_mask = rotated_mask.reshape(self.col_shape)
-             # Binarize again just in case interpolation did something weird
-             rotated_mask = (rotated_mask > 0.5).astype(bool)
+        if self.mask is not None:
+            rotated_mask = self.maskAt(points).reshape(self.col_shape)
 
         points = self.reshapePointsToArr(points,self.col_shape)
         return Column(rotated_bands,points,footprint_id, mask=rotated_mask)
@@ -263,22 +262,54 @@ class ColumnExtractor:
         points = np.moveaxis(points,0,-1)
         return points
     
-    def getFootprintID(self,points):
-        sparse_points = points
-        id = None
-        for band in self.footprints.keys():
-            interpolator = self.footprint_interpolators[band]
-            col_footprint_ids = interpolator((sparse_points[1].flatten(),sparse_points[0].flatten()))
-            present_ids = np.unique(col_footprint_ids[~np.isnan(col_footprint_ids)])
+    def getFootprintID(self, points):
+        """The detector ID shared by every point of the column, or None.
 
-            if present_ids.size != 1:
+        None when the column lies wholly outside the footprint rasters, when it
+        touches more than one ID in any band, or when the bands disagree.
+        Points outside a raster are ignored, as before.
+
+        Looks each point up by index arithmetic (``_nearest_index``) and tests
+        min == max, instead of a 'nearest' RegularGridInterpolator plus
+        np.unique. Same answer, ~5x faster; this was the costliest part of
+        building a column, and the interpolators held float64 copies of every
+        footprint raster (~5 GB for a 13-band tile).
+        """
+        ys, xs = points[1].ravel(), points[0].ravel()
+        fid = None
+        for band, footprint in self.footprints.items():
+            res = BAND_RESOLUTIONS[band]
+            iy = self._nearest_index(ys, footprint.shape[0], res)
+            ix = self._nearest_index(xs, footprint.shape[1], res)
+            inside = (iy >= 0) & (ix >= 0)
+            if not inside.any():
                 return None
-            
-            if id is None:
-                id = present_ids[0]
-            elif id != present_ids[0]:
+            ids = footprint[iy[inside], ix[inside]]
+            lo = ids.min()
+            if lo != ids.max():
                 return None
-        return id
+            if fid is None:
+                fid = float(lo)
+            elif fid != lo:
+                return None
+        return fid
+
+    @staticmethod
+    def _nearest_index(coord, n, res):
+        """Index of the nearest of n samples at 0, res, 2*res, ...; -1 outside.
+
+        Matches RegularGridInterpolator(method='nearest', bounds_error=False):
+        outside means beyond the first or last sample (not half a pixel past
+        it), and a point exactly half-way goes to the lower index. The
+        fraction is computed as scipy does, (coord - lo) / (hi - lo); taking
+        coord / res - i instead can round the other way at a half-way point
+        when res is not a whole number.
+        """
+        i = np.clip(np.floor(coord / res), 0, max(n - 2, 0)).astype(np.int64)
+        lo, hi = i * res, (i + 1) * res
+        idx = i + ((coord - lo) / (hi - lo) > 0.5)
+        idx[(coord < 0) | (coord > (n - 1) * res)] = -1
+        return idx
 
 
     def __getitem__(self,idx):
@@ -299,66 +330,36 @@ class ColumnExtractor:
             yield self[i]
 
 class ColumnIterator:
-    def __init__(self, extractor, n_workers, temp_dir, max_queue_size=None):
+    def __init__(self, extractor, n_workers, max_queue_size=None):
         if max_queue_size is None:
             max_queue_size = n_workers * 2
         self.length = len(extractor)
-        self.extractor = extractor
-        self.temp_dir = temp_dir 
         self.queue = Queue(maxsize=max_queue_size)
-        self.process = Process(target=self._worker, args=(self.queue, n_workers))
+        # A static target, so that starting the producer under spawn pickles
+        # only these arguments, not this object (which holds the Process).
+        self.process = Process(target=ColumnIterator._worker,
+                               args=(self.queue, self.length, n_workers))
         self.process.start()
 
-    def _worker(self, queue, n_workers):
-        """Produce one queue item per column.
+    @staticmethod
+    def _worker(queue, length, n_workers):
+        """Produce one queue item per column: its index.
+
+        The consumers build the columns themselves (see
+        ``CloudHeightProcessor._worker_job``). Building them here, in this one
+        process, capped the whole retrieval at ~1 column/s and pickled ~90 MB
+        per column through a temp dir.
 
         Every exit path must send the sentinels, or the consumers block for
         ever: they only stop on None, and the main loop only stops once it has
-        counted one result per column. A column that cannot be built is sent as
-        EMPTY_COLUMN so the count still balances.
+        counted one result per column.
         """
         try:
-            for i in range(self.length):
-                try:
-                    column = self.extractor[i]
-                except Exception:
-                    logger.exception(
-                        "Column %d could not be built; sending it as empty", i)
-                    column = None
-
-                while queue.full():
-                    time.sleep(0.1)  # Wait for space in the queue
-
-                if column is not None:
-                    filename = f"column_{uuid.uuid4()}.pkl"
-                    column_path = os.path.join(self.temp_dir, filename)
-
-                    try:
-                        with open(column_path, 'wb') as f:
-                            pickle.dump(column, f)
-                    except Exception:
-                        logger.exception(
-                            "Column %d could not be written to %s; "
-                            "sending it as empty", i, self.temp_dir)
-                        queue.put("EMPTY_COLUMN")
-                        continue
-
-                    queue.put(column_path)
-                else:
-                    queue.put("EMPTY_COLUMN")
+            for i in range(length):
+                queue.put(i)        # blocks while the queue is full
         finally:
             for _ in range(n_workers):
                 queue.put(None)
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        column = self.queue.get()
-        if column is None:
-            self.process.join() 
-            raise StopIteration
-        return column
 
     def close(self):
         """Terminate the producer process if still running."""

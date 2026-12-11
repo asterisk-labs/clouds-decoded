@@ -179,7 +179,9 @@ class CloudHeightConfig(BaseProcessorConfig):
     )
     temp_dir: Optional[str] = Field(
         default=None,
-        description="Temporary directory for intermediate files (default: /dev/shm)"
+        description="Unused. Columns used to be pickled through this directory; "
+                    "the workers now build them directly. Kept so existing "
+                    "configs still validate."
     )
     stall_timeout: float = Field(
         default=900.0,
