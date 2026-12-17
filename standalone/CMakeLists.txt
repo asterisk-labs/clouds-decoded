@@ -18,8 +18,17 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>" "$<$<COMPILE_LANG
 
 find_package(CUDAToolkit REQUIRED)
 
+set(CD_TRT_INCLUDE "" CACHE PATH "TensorRT headers (NvInferRuntime.h)")
+set(CD_TRT_LIB_DIR "" CACHE PATH "Directory with libnvinfer.so.10")
+
+add_library(cd_nvinfer SHARED IMPORTED)
+set_target_properties(cd_nvinfer PROPERTIES
+  IMPORTED_LOCATION "${CD_TRT_LIB_DIR}/libnvinfer.so.10"
+  INTERFACE_INCLUDE_DIRECTORIES "${CD_TRT_INCLUDE}")
+
 add_library(cd_common STATIC
-  src/common/scene.cpp)
+  src/common/scene.cpp
+  src/common/trt.cpp)
 target_include_directories(cd_common PUBLIC ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(cd_common PUBLIC CUDA::cudart_static)
+target_link_libraries(cd_common PUBLIC CUDA::cudart_static cd_nvinfer)
 
