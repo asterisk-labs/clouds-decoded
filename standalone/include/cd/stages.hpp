@@ -45,4 +45,11 @@ DeviceRaster<float> run_albedo(const Scene& scene, const DeviceRaster<uint8_t>& 
 HostRaster<float> albedo_tif_bands(const DeviceRaster<float>& albedo, bool datadriven,
                                    std::vector<std::string>& band_names, cudaStream_t stream);
 
+// Five property bands at 60 m (1830 x 1830 for a full tile), NaN nodata;
+// height is at 60 m and albedo has 13 bands at 300 m.
+// Python: modules/refocus/processor.py, modules/refl2prop/processor.py
+DeviceRaster<float> run_cloud_properties(const Scene& scene, const DeviceRaster<float>& height,
+                                         const DeviceRaster<float>& albedo, TrtEngine& engine,
+                                         cudaStream_t stream);
+
 }  // namespace cd
