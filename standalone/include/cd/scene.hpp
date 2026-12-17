@@ -3,6 +3,7 @@
 
 #include <array>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cd/common.hpp"
@@ -53,5 +54,9 @@ struct Scene {
 
   const Band& band(const std::string& name) const;
 };
+
+// datetime.timetuple().tm_yday of "YYYY-MM-DD..."; 0 when the text is not a
+// valid date, as for Python's sensing time None.
+int day_of_year(std::string_view iso);
 
 }  // namespace cd
