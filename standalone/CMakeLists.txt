@@ -32,3 +32,11 @@ add_library(cd_common STATIC
 target_include_directories(cd_common PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(cd_common PUBLIC CUDA::cudart_static cd_nvinfer)
 
+add_library(cd_testing STATIC
+  src/common/npy.cpp
+  src/common/golden.cpp)
+target_link_libraries(cd_testing PUBLIC cd_common)
+
+add_executable(test_common tests/test_common.cpp)
+target_link_libraries(test_common PRIVATE cd_testing)
+
