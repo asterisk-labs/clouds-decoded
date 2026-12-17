@@ -47,6 +47,6 @@ target_link_libraries(cd_testing PUBLIC cd_common)
 add_executable(test_common tests/test_common.cpp)
 target_link_libraries(test_common PRIVATE cd_testing)
 
-foreach(stage io mask)
+foreach(stage io mask height)
   add_subdirectory(src/${stage})
 endforeach()

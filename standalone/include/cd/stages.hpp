@@ -27,4 +27,9 @@ void write_geotiff(const std::string& path, const HostRaster<uint8_t>& r, const 
 // Python: modules/cloud_mask/processor.py
 DeviceRaster<uint8_t> run_cloud_mask(const Scene& scene, TrtEngine& engine, cudaStream_t stream);
 
+// One band at 60 m (1830 x 1830 for a full tile), NaN nodata; mask is at 15 m.
+// Python: modules/cloud_height_emulator/processor.py
+DeviceRaster<float> run_cloud_height(const Scene& scene, const DeviceRaster<uint8_t>& mask,
+                                     TrtEngine& engine, cudaStream_t stream);
+
 }  // namespace cd
