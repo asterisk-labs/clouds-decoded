@@ -17,6 +17,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>" "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>")
 
 find_package(CUDAToolkit REQUIRED)
+find_package(ZLIB REQUIRED)
 
 set(CD_TRT_INCLUDE "" CACHE PATH "TensorRT headers (NvInferRuntime.h)")
 set(CD_TRT_LIB_DIR "" CACHE PATH "Directory with libnvinfer.so.10")

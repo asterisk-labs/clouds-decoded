@@ -14,4 +14,12 @@ namespace cd {
 // Python: shared_utils/data/sentinel.py
 Scene read_safe(const std::string& safe_dir, cudaStream_t stream);
 
+// Band-sequential GeoTIFF; shape, resolution and band order come from r.
+// CRS and origin come from geo; nodata and optional band names are explicit.
+// Python: shared_utils/data/base.py
+void write_geotiff(const std::string& path, const HostRaster<float>& r, const GeoRef& geo,
+                   float nodata, const std::vector<std::string>& band_names = {});
+void write_geotiff(const std::string& path, const HostRaster<uint8_t>& r, const GeoRef& geo,
+                   uint8_t nodata, const std::vector<std::string>& band_names = {});
+
 }  // namespace cd
