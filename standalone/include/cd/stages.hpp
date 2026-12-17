@@ -32,4 +32,17 @@ DeviceRaster<uint8_t> run_cloud_mask(const Scene& scene, TrtEngine& engine, cuda
 DeviceRaster<float> run_cloud_height(const Scene& scene, const DeviceRaster<uint8_t>& mask,
                                      TrtEngine& engine, cudaStream_t stream);
 
+// 13 bands at 300 m (366 x 366 for a full tile), NaN nodata; order is
+// B01..B08, B09, B10, B11, B12, B8A.
+// Below 5 % clear sky the data-driven fallback runs `engine` (the
+// albedo_datadriven plan) and sets *datadriven.
+// Python: modules/albedo_estimator/processor.py, datadriven/processor.py
+DeviceRaster<float> run_albedo(const Scene& scene, const DeviceRaster<uint8_t>& mask, TrtEngine& engine,
+                               cudaStream_t stream, bool* datadriven = nullptr);
+
+// albedo.tif bands and names in Python's order: kBandNames after the
+// data-driven fallback, otherwise the order of run_albedo.
+HostRaster<float> albedo_tif_bands(const DeviceRaster<float>& albedo, bool datadriven,
+                                   std::vector<std::string>& band_names, cudaStream_t stream);
+
 }  // namespace cd

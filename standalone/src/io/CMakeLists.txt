@@ -2,6 +2,7 @@ add_library(cd_io STATIC
   xml.cpp
   jp2_gpu.cpp
   utm.cpp
+  angle_grids.cpp
   footprint_angle.cu
   safe_reader.cpp
   geotiff.cpp)

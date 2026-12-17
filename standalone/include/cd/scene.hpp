@@ -55,8 +55,22 @@ struct Scene {
   const Band& band(const std::string& name) const;
 };
 
+// Sun and viewing angle grids of MTD_TL.xml in degrees, row-major. The view
+// grids are the nanmean over every band and detector grid, with empty cells
+// taken from the nearest cell as scipy's distance_transform_edt picks it.
+// Python: Sentinel2Scene._get_sun_angle_grids, _get_view_angle_grids
+struct AngleGrids {
+  int rows = 0;
+  int cols = 0;
+  std::vector<double> sun_zenith, sun_azimuth, view_zenith, view_azimuth;
+};
+AngleGrids read_angle_grids(const std::string& safe_dir);
+
 // datetime.timetuple().tm_yday of "YYYY-MM-DD..."; 0 when the text is not a
 // valid date, as for Python's sensing time None.
 int day_of_year(std::string_view iso);
+
+// pyproj from WGS 84 / UTM (EPSG 326zz, 327zz) to latitude and longitude in degrees.
+void utm_to_lat_lon(int epsg, const double* x, const double* y, size_t n, double* lat_deg, double* lon_deg);
 
 }  // namespace cd
