@@ -22,4 +22,9 @@ void write_geotiff(const std::string& path, const HostRaster<float>& r, const Ge
 void write_geotiff(const std::string& path, const HostRaster<uint8_t>& r, const GeoRef& geo,
                    uint8_t nodata, const std::vector<std::string>& band_names = {});
 
+// One band at 15 m (7320 x 7320 for a full tile): 0 clear, 1 cloud, also
+// outside the swath, as in Python; 255 is only the GeoTIFF nodata tag.
+// Python: modules/cloud_mask/processor.py
+DeviceRaster<uint8_t> run_cloud_mask(const Scene& scene, TrtEngine& engine, cudaStream_t stream);
+
 }  // namespace cd
