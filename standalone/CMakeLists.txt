@@ -50,3 +50,6 @@ target_link_libraries(test_common PRIVATE cd_testing)
 foreach(stage io mask height albedo props)
   add_subdirectory(src/${stage})
 endforeach()
+
+add_executable(clouds-decoded-rt src/main.cpp)
+target_link_libraries(clouds-decoded-rt PRIVATE cd_io cd_mask cd_height cd_albedo cd_props cd_common)
